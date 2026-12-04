@@ -1,0 +1,19 @@
+{
+  "name": "rise-and-run",
+  "version": "v1.1.0",
+  "description": "Raise, lower or slope a stretch of existing track live in Subway Builder, with ramps that spill over at one constant grade.",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/engine.test.cjs"
+  },
+  "keywords": [
+    "subway-builder",
+    "mod"
+  ],
+  "author": "YellowAquarium",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YellowAquarium/rise-and-run"
+  }
+}
