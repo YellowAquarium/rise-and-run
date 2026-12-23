@@ -193,6 +193,29 @@
     return mx - mn < 1e-6;
   }
 
+  // Is point p inside the polygon (a list of [lng, lat] corners)?
+  function insidePolygon(p, poly) {
+    var inside = false;
+    for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      var a = poly[i], b = poly[j];
+      if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+    }
+    return inside;
+  }
+  function limitValue(v, fallback) { return v === undefined || v === null || v === '' || !isFinite(Number(v)) ? fallback : Number(v); }
+  function heightFits(elev, min, max) {
+    return elev >= limitValue(min, -Infinity) - 0.005 && elev <= limitValue(max, Infinity) + 0.005;
+  }
+  /** Every node (joint or track end) inside the polygon, optionally only those between two heights. */
+  function nodesInArea(g, poly, min, max) {
+    var w = Infinity, e = -Infinity, so = Infinity, no = -Infinity;
+    poly.forEach(function (c) { w = Math.min(w, c[0]); e = Math.max(e, c[0]); so = Math.min(so, c[1]); no = Math.max(no, c[1]); });
+    return g.nodes.filter(function (n) {
+      var c = n.coord;
+      return c[0] >= w && c[0] <= e && c[1] >= so && c[1] <= no && heightFits(n.elev, min, max) && insidePolygon(c, poly);
+    });
+  }
+
   function slopeLimitFor(trackTypeId, userMax) {
     var lim = userMax > 0 ? userMax : Infinity;
     try {
@@ -205,7 +228,9 @@
 
   /**
    * Work out a plan. opts:
-   *  selection: 'track' | 'stations'
+   *  selection: 'track' | 'stations' | 'area'
+   *  area: corners of the box as [lng, lat] (area selection only; always one height)
+   *  areaMin, areaMax: only take nodes between these heights (area selection only; empty = no limit)
    *  start, end: node ids (track selection) or station ids (station selection)
    *  parallel: boolean (track selection only)
    *  mode: 'flat' | 'slope'
@@ -216,7 +241,7 @@
     var g = buildGraph(tracks);
     var stByTrack = stationIndex(stations);
     var stById = new Map(stations.map(function (s) { return [s.id, s]; }));
-    var result = { ok: false, errors: [], warnings: [], stretch: new Set(), ramps: [], changes: new Map(), lanes: 0 };
+    var result = { ok: false, errors: [], warnings: [], stretch: new Set(), ramps: [], changes: new Map(), lanes: 0, nodes: 0 };
     var target = new Map(); // node -> new elevation
     var userMax = Number(opts.maxGrade) > 0 ? Number(opts.maxGrade) : 0;
 
@@ -237,7 +262,13 @@
     }
 
     // ---- 1. the stretch ----------------------------------------------------------------
-    if (opts.selection === 'stations') {
+    if (opts.selection === 'area') {
+      var picked = opts.area ? nodesInArea(g, opts.area, opts.areaMin, opts.areaMax) : [];
+      if (!picked.length) { result.errors.push('There are no track nodes in the box' + (opts.area && nodesInArea(g, opts.area).length ? ' between those heights.' : '.')); return result; }
+      result.nodes = picked.length;
+      // step 2 adds the track between them to the stretch
+      picked.forEach(function (n) { setTarget(n, Number(opts.height), 'inside the box'); });
+    } else if (opts.selection === 'stations') {
       var A = stById.get(opts.start), B = stById.get(opts.end);
       if (!A || !B) { result.errors.push('Pick both stations.'); return result; }
       if (A === B) { result.errors.push('Pick two different stations.'); return result; }
@@ -376,12 +407,14 @@
 
     // ---- 4. ramps: every track leaving an edited point gets one ------------------------------
     var rampNodeTarget = new Map();
+    var joined = new Set(); // track between two edited points, already sloped from one to the other
     target.forEach(function (h, E) {
       E.ends.forEach(function (en) {
         var t0 = en.t;
         if (result.stretch.has(t0.id)) return;
         var oldE = en.end === 's' ? t0.startElevation : t0.endElevation;
         if (Math.abs(h - oldE) < 1e-9) return; // height not changing here
+        if (joined.has(t0.id)) return;
         var items = [], L = 0, cur = E, t = t0, lim = userMax > 0 ? userMax : Infinity, stop = null, steps = 0;
         for (;;) {
           var fe = farEnd(g, t, cur), next = fe.node;
@@ -390,7 +423,10 @@
           items.push({ t: t, from: cur, to: next, sTo: L, fromEnd: fe.end === 'e' ? 's' : 'e' });
           var oldNext = fe.end === 's' ? t.startElevation : t.endElevation;
           var grade = Math.abs(h - oldNext) / L * 100;
-          if (target.has(next)) { stop = { why: 'loop', grade: grade, oldEnd: oldNext }; break; }
+          if (target.has(next)) { // runs into another edited point: slope from one to the other
+            stop = { why: 'joins', grade: Math.abs(h - target.get(next)) / L * 100, oldEnd: target.get(next) };
+            break;
+          }
           if (grade <= lim + 1e-9) { stop = { why: 'fits', grade: grade, oldEnd: oldNext }; break; }
           if (next.ends.length !== 2) { stop = { why: next.ends.length > 2 ? 'junction' : 'deadend', grade: grade, oldEnd: oldNext }; break; }
           if (L >= MAX_RAMP_M) { stop = { why: 'length', grade: grade, oldEnd: oldNext }; break; }
@@ -407,8 +443,10 @@
         }
         var ramp = { from: E.coord, length: L, grade: stop.grade, limit: lim, segments: items.length, trackIds: items.map(function (x) { return x.t.id; }), why: stop.why, endCoord: endNode.coord };
         result.ramps.push(ramp);
-        if (stop.why !== 'fits') {
-          var reason = stop.why === 'junction' ? 'reaches a junction' : stop.why === 'deadend' ? 'reaches the end of the track' : 'is longer than ' + MAX_RAMP_M + ' m';
+        var joins = stop.why === 'joins';
+        if (joins) items.forEach(function (it) { joined.add(it.t.id); });
+        if (joins ? stop.grade > lim + 1e-9 : stop.why !== 'fits') {
+          var reason = stop.why === 'junction' ? 'reaches a junction' : stop.why === 'deadend' ? 'reaches the end of the track' : joins ? 'runs into another edited point' : 'is longer than ' + MAX_RAMP_M + ' m';
           result.warnings.push({ kind: 'grade', text: 'A ramp ' + reason + ' after ' + Math.round(L) + ' m and stops there at ' + stop.grade.toFixed(2) + '%, over the ' + (isFinite(lim) ? lim + '%' : 'no') + ' limit.', coord: endNode.coord });
         }
         // heights along the ramp: one constant grade from E to the far end
@@ -416,7 +454,7 @@
           var hFrom = i === 0 ? h : rampNodeTarget.get(it.from);
           var hTo = i === items.length - 1 ? hEnd : h + (hEnd - h) * (it.sTo / L);
           if (i < items.length - 1) {
-            if (rampNodeTarget.has(it.to) && Math.abs(rampNodeTarget.get(it.to) - hTo) > 1e-6) {
+            if (!joins && rampNodeTarget.has(it.to) && Math.abs(rampNodeTarget.get(it.to) - hTo) > 1e-6) {
               result.warnings.push({ kind: 'conflict', text: 'Two ramps meet at one point with different heights; kept the first.', coord: it.to.coord });
               hTo = rampNodeTarget.get(it.to);
             }
@@ -438,7 +476,7 @@
     // drop changes that change nothing
     result.changes.forEach(function (c, id) {
       var t = g.byId.get(id);
-      if (Math.abs(c.start - t.startElevation) < 1e-9 && Math.abs(c.end - t.endElevation) < 1e-9 && c.kind === 'ramp') result.changes.delete(id);
+      if (Math.abs(c.start - t.startElevation) < 1e-9 && Math.abs(c.end - t.endElevation) < 1e-9 && (c.kind === 'ramp' || opts.selection === 'area')) result.changes.delete(id);
     });
     result.ok = result.errors.length === 0;
     return result;
@@ -492,7 +530,9 @@
     selection: 'track', parallel: true, mode: 'flat',
     height: '', startHeight: '', endHeight: '', maxGrade: '',
     start: null, end: null,           // { id, label, coord, elev }
-    picking: null,                    // 'start' | 'end' | null
+    area: null,                       // { corners, nodes: [{ coord, elev }] }
+    areaMin: '', areaMax: '',
+    picking: null,                    // 'start' | 'end' | 'area' | null
     plan: null, accept: false, message: ''
   };
   var listeners = new Set();
@@ -509,22 +549,30 @@
       api.map.registerSource(SRC, { type: 'geojson', data: EMPTY });
       api.map.registerLayer({ id: SRC + '-lines', type: 'line', source: SRC, filter: ['==', ['geometry-type'], 'LineString'],
         layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-width': 7, 'line-opacity': 0.85,
+        paint: { 'line-width': ['match', ['get', 'kind'], 'box', 2, 7], 'line-opacity': 0.85,
           'line-color': ['match', ['get', 'kind'], 'stretch', '#22d3ee', 'ramp', '#f59e0b', '#ffffff'] } });
       api.map.registerLayer({ id: SRC + '-points', type: 'circle', source: SRC, filter: ['==', ['geometry-type'], 'Point'],
-        paint: { 'circle-radius': 8, 'circle-stroke-width': 2, 'circle-stroke-color': '#000000',
+        paint: { 'circle-radius': ['match', ['get', 'kind'], 'node', 4, 8], 'circle-stroke-width': ['match', ['get', 'kind'], 'node', 1, 2], 'circle-stroke-color': '#000000',
           'circle-color': ['match', ['get', 'kind'], 'start', '#22c55e', 'end', '#3b82f6', 'warning', '#ef4444', '#ffffff'] } });
     } catch (e) { console.warn(TAG + ' Could not add preview layers', e); }
   }
   function drawPreview() {
     var map = getMap(); if (!map) return;
     var fc = { type: 'FeatureCollection', features: [] };
+    if (state.area) {
+      fc.features.push({ type: 'Feature', properties: { kind: 'box' }, geometry: { type: 'LineString', coordinates: state.area.corners.concat([state.area.corners[0]]) } });
+    }
     if (state.plan) {
       var byId = new Map(api.gameState.getTracks().map(function (t) { return [t.id, t]; }));
       state.plan.changes.forEach(function (c, id) {
         var t = byId.get(id); if (!t) return;
         fc.features.push({ type: 'Feature', properties: { kind: c.kind }, geometry: { type: 'LineString', coordinates: t.coords } });
       });
+    }
+    areaNodes().forEach(function (n) {
+      fc.features.push({ type: 'Feature', properties: { kind: 'node' }, geometry: { type: 'Point', coordinates: n.coord } });
+    });
+    if (state.plan) {
       state.plan.warnings.forEach(function (w) {
         if (w.coord) fc.features.push({ type: 'Feature', properties: { kind: 'warning' }, geometry: { type: 'Point', coordinates: w.coord } });
       });
@@ -532,6 +580,26 @@
     if (state.start) fc.features.push({ type: 'Feature', properties: { kind: 'start' }, geometry: { type: 'Point', coordinates: state.start.coord } });
     if (state.end) fc.features.push({ type: 'Feature', properties: { kind: 'end' }, geometry: { type: 'Point', coordinates: state.end.coord } });
     try { var src = map.getSource(SRC); if (src) src.setData(fc); } catch (e) { /* ignore */ }
+  }
+
+  // ---- area selection ----
+  function readArea(corners) {
+    var g = buildGraph(api.gameState.getTracks());
+    return { corners: corners, nodes: nodesInArea(g, corners).map(function (n) { return { coord: n.coord, elev: n.elev }; }) };
+  }
+  // The nodes in the box that the height filter lets through
+  function areaNodes() {
+    if (!state.area) return [];
+    return state.area.nodes.filter(function (n) { return heightFits(n.elev, state.areaMin, state.areaMax); });
+  }
+  function areaLabel() {
+    if (!state.area) return 'not set';
+    var nodes = areaNodes(), all = state.area.nodes.length;
+    if (!nodes.length) return all ? 'no nodes at those heights (' + all + ' in the box)' : 'no nodes in the box';
+    var lo = Infinity, hi = -Infinity;
+    nodes.forEach(function (n) { lo = Math.min(lo, n.elev); hi = Math.max(hi, n.elev); });
+    return nodes.length + (nodes.length < all ? ' of ' + all : '') + ' node' + (all === 1 ? '' : 's') + ', ' +
+      (hi - lo < 0.05 ? 'all at ' + lo.toFixed(1) + ' m' : lo.toFixed(1) + ' to ' + hi.toFixed(1) + ' m');
   }
 
   function nearestPick(map, point) {
@@ -590,7 +658,76 @@
     try { canvas.style.cursor = 'crosshair'; } catch (e) { /* ignore */ }
     set({ picking: which, message: 'Click a ' + (state.selection === 'stations' ? 'station' : 'track end (a joint between segments)') + ' on the map. Esc cancels.' });
   }
+  // Drag a box on the map. It is kept as four corners, so it still fits when the map is turned or tilted.
+  // Only the left button draws; the wheel and the other buttons still move the map.
+  var boxEl = null;
+  function startArea() {
+    var map = getMap();
+    if (!map) { set({ message: 'The map is not ready yet.' }); return; }
+    stopPicking();
+    var canvas = map.getCanvas(), from = null, done = false, mine;
+    var inMap = function (e) { return e.target === canvas || map.getCanvasContainer().contains(e.target); };
+    var stop = function (e) { e.stopImmediatePropagation(); e.preventDefault(); };
+    var block = function (e) { if (from || (inMap(e) && e.button === 0)) stop(e); };
+    var clampToMap = function (e) {
+      var b = canvas.getBoundingClientRect();
+      return { x: Math.max(b.left, Math.min(b.right, e.clientX)), y: Math.max(b.top, Math.min(b.bottom, e.clientY)) };
+    };
+    var draw = function (to) {
+      if (!boxEl) {
+        boxEl = document.createElement('div');
+        boxEl.style.cssText = 'position:fixed;z-index:9999;pointer-events:none;border:2px solid #22d3ee;background:rgba(34,211,238,0.15);box-sizing:border-box';
+        document.body.appendChild(boxEl);
+      }
+      boxEl.style.left = Math.min(from.x, to.x) + 'px'; boxEl.style.top = Math.min(from.y, to.y) + 'px';
+      boxEl.style.width = Math.abs(to.x - from.x) + 'px'; boxEl.style.height = Math.abs(to.y - from.y) + 'px';
+    };
+    var down = function (e) {
+      if (done || from || !inMap(e) || e.button !== 0) { block(e); return; }
+      stop(e);
+      from = clampToMap(e);
+    };
+    var move = function (e) { if (!from) return; stop(e); draw(clampToMap(e)); };
+    var up = function (e) {
+      if (!from) {
+        block(e);
+        if (done) setTimeout(function () { if (pickListeners === mine) stopPicking(); }, 80);
+        return;
+      }
+      if (e.button !== 0) { stop(e); return; }
+      stop(e);
+      var a = from, b = clampToMap(e);
+      from = null;
+      if (boxEl) { boxEl.remove(); boxEl = null; }
+      if (Math.abs(a.x - b.x) < 5 || Math.abs(a.y - b.y) < 5) { set({ message: 'Hold the left button and drag to draw the box.' }); return; }
+      var o = canvas.getBoundingClientRect();
+      var corners = [[a.x, a.y], [b.x, a.y], [b.x, b.y], [a.x, b.y]].map(function (c) {
+        var ll = map.unproject([c[0] - o.left, c[1] - o.top]);
+        return [ll.lng, ll.lat];
+      });
+      done = true;
+      state.picking = null;
+      set({ area: readArea(corners), plan: null, accept: false, message: '' });
+      drawPreview();
+      setTimeout(stopPicking, 80); // mouseup and click still follow; keep catching them briefly
+    };
+    var cancel = function () {
+      if (from) { // the button is still down: catch its release as well
+        from = null; done = true;
+        if (boxEl) { boxEl.remove(); boxEl = null; }
+        set({ picking: null, message: 'Box cancelled.' });
+      } else { stopPicking(); set({ message: 'Box cancelled.' }); }
+    };
+    var key = function (e) { if (e.key === 'Escape') cancel(); };
+    pickListeners = [['pointerdown', down], ['mousedown', block], ['pointermove', move], ['mousemove', function (e) { if (from) stop(e); }],
+      ['pointerup', up], ['mouseup', block], ['click', block], ['dblclick', block], ['pointercancel', cancel], ['keydown', key]];
+    mine = pickListeners;
+    pickListeners.forEach(function (l) { window.addEventListener(l[0], l[1], true); });
+    try { canvas.style.cursor = 'crosshair'; } catch (e) { /* ignore */ }
+    set({ picking: 'area', message: 'Drag a box around the track to edit. Esc cancels.' });
+  }
   function stopPicking() {
+    if (boxEl) { boxEl.remove(); boxEl = null; }
     if (pickListeners) pickListeners.forEach(function (l) { window.removeEventListener(l[0], l[1], true); });
     pickListeners = null;
     var map = getMap();
@@ -599,10 +736,13 @@
   }
 
   function runPreview() {
-    if (!state.start || !state.end) { set({ message: 'Pick a start and an end first.' }); return; }
-    var need = state.mode === 'flat' ? [state.height] : [state.startHeight, state.endHeight];
+    var byArea = state.selection === 'area', mode = byArea ? 'flat' : state.mode;
+    if (byArea && !state.area) { set({ message: 'Draw a box first.' }); return; }
+    if (!byArea && (!state.start || !state.end)) { set({ message: 'Pick a start and an end first.' }); return; }
+    var need = mode === 'flat' ? [state.height] : [state.startHeight, state.endHeight];
     if (need.some(function (v) { return v === '' || !isFinite(Number(v)); })) { set({ message: 'Enter the height' + (need.length > 1 ? 's' : '') + ' in metres.' }); return; }
-    var p = plan({ selection: state.selection, start: state.start.id, end: state.end.id, parallel: state.parallel, mode: state.mode,
+    var p = plan({ selection: state.selection, start: state.start && state.start.id, end: state.end && state.end.id, parallel: state.parallel, mode: mode,
+      area: state.area && state.area.corners, areaMin: state.areaMin, areaMax: state.areaMax,
       height: state.height, startHeight: state.startHeight, endHeight: state.endHeight, maxGrade: state.maxGrade },
       api.gameState.getTracks(), api.gameState.getStations());
     set({ plan: p, accept: false, message: '' });
@@ -612,17 +752,20 @@
     var p = state.plan; if (!p || !p.ok) return;
     if (p.warnings.length && !state.accept) return; // Apply stays greyed out until warnings are accepted
     var n = applyPlan(p);
+    if (state.area) state.area = readArea(state.area.corners);
     set({ plan: null, accept: false, message: 'Changed ' + n + ' track segments. Undo is in this panel.' });
     drawPreview();
     try { api.ui.showNotification('Changed ' + n + ' track segments.', 'success', 'Rise & Run'); } catch (e) { /* ignore */ }
   }
   function runUndo() {
     var n = undo();
+    if (state.area) { state.area = readArea(state.area.corners); state.plan = null; state.accept = false; }
     set({ message: n ? 'Undid the last edit (' + n + ' segments).' : 'Nothing to undo.' });
+    drawPreview();
   }
   function clearAll() {
     stopPicking();
-    set({ start: null, end: null, plan: null, accept: false, message: '', startHeight: '', endHeight: '' });
+    set({ start: null, end: null, area: null, areaMin: '', areaMax: '', plan: null, accept: false, message: '', startHeight: '', endHeight: '' });
     drawPreview();
   }
 
@@ -693,28 +836,37 @@
       return h('input', { value: value, placeholder: placeholder || '', onChange: function (e) { onChange(e.target.value); },
         style: { width: '80px', padding: '3px 6px', borderRadius: '6px', border: '1px solid rgba(128,128,128,0.5)', background: 'transparent', fontSize: '12px', color: 'inherit' } });
     };
-    var changeSel = function (patch) { stopPicking(); set(Object.assign({ start: null, end: null, plan: null, accept: false, message: '' }, patch)); drawPreview(); };
+    var changeSel = function (patch) { stopPicking(); set(Object.assign({ start: null, end: null, area: null, areaMin: '', areaMax: '', plan: null, accept: false, message: '' }, patch)); drawPreview(); };
     var p = state.plan;
+    var byArea = state.selection === 'area', mode = byArea ? 'flat' : state.mode;
     var canApply = !!(p && p.ok && p.changes.size) && !(p.warnings.length && !state.accept);
 
     // ---- scrolling part: settings and results ----
     var body = [
       h('div', { key: 'sel', style: row }, h('span', { style: label }, 'Select by'),
         btn('Track', function () { changeSel({ selection: 'track' }); }, state.selection === 'track'),
-        btn('Stations', function () { changeSel({ selection: 'stations' }); }, state.selection === 'stations')),
+        btn('Stations', function () { changeSel({ selection: 'stations' }); }, state.selection === 'stations'),
+        btn('Area', function () { changeSel({ selection: 'area' }); }, byArea)),
       state.selection === 'track' ? h('label', { key: 'par', style: Object.assign({}, row, { fontSize: '12px' }) },
         h('input', { type: 'checkbox', checked: state.parallel, onChange: function (e) { set({ parallel: e.target.checked, plan: null }); drawPreview(); } }),
         ' Include parallel tracks (same type, within ' + PARALLEL_MAX_M + ' m)') : null,
-      h('div', { key: 'st', style: row }, h('span', { style: label }, 'Start'),
+      byArea ? h('div', { key: 'ar', style: row }, h('span', { style: label }, 'Box'),
+        btn(state.picking === 'area' ? 'Drag on the map...' : state.area ? 'Redraw' : 'Draw', startArea, state.picking === 'area'),
+        h('span', { style: { fontSize: '12px' } }, areaLabel())) : null,
+      byArea ? h('div', { key: 'af', style: row }, h('span', { style: label }, 'Only heights (m)'),
+        input(state.areaMin, function (v) { set({ areaMin: v, plan: null, accept: false }); drawPreview(); }, 'from'),
+        input(state.areaMax, function (v) { set({ areaMax: v, plan: null, accept: false }); drawPreview(); }, 'to'),
+        h('span', { style: { fontSize: '11px', opacity: 0.6 } }, 'empty = everything')) : null,
+      byArea ? null : h('div', { key: 'st', style: row }, h('span', { style: label }, 'Start'),
         btn(state.picking === 'start' ? 'Click the map...' : 'Pick', function () { startPicking('start'); }, state.picking === 'start'),
         h('span', { style: { fontSize: '12px' } }, state.start ? state.start.label : 'not set')),
-      h('div', { key: 'en', style: row }, h('span', { style: label }, 'End'),
+      byArea ? null : h('div', { key: 'en', style: row }, h('span', { style: label }, 'End'),
         btn(state.picking === 'end' ? 'Click the map...' : 'Pick', function () { startPicking('end'); }, state.picking === 'end'),
         h('span', { style: { fontSize: '12px' } }, state.end ? state.end.label : 'not set')),
-      h('div', { key: 'md', style: row }, h('span', { style: label }, 'Edit'),
+      byArea ? null : h('div', { key: 'md', style: row }, h('span', { style: label }, 'Edit'),
         btn('One height', function () { set({ mode: 'flat', plan: null }); drawPreview(); }, state.mode === 'flat'),
         btn('Slope start to end', function () { set({ mode: 'slope', plan: null }); drawPreview(); }, state.mode === 'slope')),
-      state.mode === 'flat'
+      mode === 'flat'
         ? h('div', { key: 'hf', style: row }, h('span', { style: label }, 'Height (m)'), input(state.height, function (v) { set({ height: v, plan: null }); }, 'e.g. 10'))
         : h('div', { key: 'hs', style: row }, h('span', { style: label }, 'Heights (m)'),
             input(state.startHeight, function (v) { set({ startHeight: v, plan: null }); }, 'start'),
@@ -730,11 +882,16 @@
       else {
         var stretchN = 0, rampN = 0;
         p.changes.forEach(function (c) { if (c.kind === 'stretch') stretchN++; else rampN++; });
-        info.push(h('div', { key: 'sum' }, stretchN + ' segments in the stretch (' + p.lanes + ' track' + (p.lanes === 1 ? '' : 's') + '), ' + rampN + ' in ' + p.ramps.length + ' ramp' + (p.ramps.length === 1 ? '' : 's') + '. Cyan: stretch, orange: ramps.'));
-        p.ramps.forEach(function (r, i) {
+        if (byArea && !p.changes.size) info.push(h('div', { key: 'sum' }, 'Everything selected is already at that height.'));
+        else info.push(h('div', { key: 'sum' }, (byArea ? stretchN + ' segments change in the box, ' : stretchN + ' segments in the stretch (' + p.lanes + ' track' + (p.lanes === 1 ? '' : 's') + '), ') + (p.ramps.length ? rampN + ' in ' + p.ramps.length + ' ramp' + (p.ramps.length === 1 ? '' : 's') : 'no ramps needed') + '. Cyan: stretch, orange: ramps.'));
+        // a box can cut through a lot of track, so long lists are cut short (the map shows every warning)
+        var MANY = 12;
+        p.ramps.slice(0, MANY).forEach(function (r, i) {
           info.push(h('div', { key: 'r' + i, style: { opacity: 0.85 } }, 'Ramp ' + (i + 1) + ': ' + r.segments + ' segment' + (r.segments === 1 ? '' : 's') + ', ' + Math.round(r.length) + ' m at ' + r.grade.toFixed(2) + '%' + (isFinite(r.limit) ? ' (limit ' + r.limit + '%)' : '')));
         });
-        p.warnings.forEach(function (w, i) { info.push(h('div', { key: 'w' + i, style: { color: '#f59e0b' } }, 'Warning: ' + w.text)); });
+        if (p.ramps.length > MANY) info.push(h('div', { key: 'rmore', style: { opacity: 0.85 } }, 'and ' + (p.ramps.length - MANY) + ' more ramps'));
+        p.warnings.slice(0, MANY).forEach(function (w, i) { info.push(h('div', { key: 'w' + i, style: { color: '#f59e0b' } }, 'Warning: ' + w.text)); });
+        if (p.warnings.length > MANY) info.push(h('div', { key: 'wmore', style: { color: '#f59e0b' } }, 'and ' + (p.warnings.length - MANY) + ' more warnings, shown as red dots on the map'));
       }
       body.push(h('div', { key: 'plan', style: { fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '3px', borderTop: '1px solid rgba(128,128,128,0.3)', paddingTop: '8px' } }, info));
     }
@@ -780,7 +937,7 @@
     console.log(TAG + ' ready.');
   }
 
-  window.RiseAndRun = { engine: { buildGraph: buildGraph, plan: plan, applyPlan: applyPlan, undo: undo, refreshGame: refreshGame }, state: state };
+  window.RiseAndRun = { engine: { buildGraph: buildGraph, nodesInArea: nodesInArea, plan: plan, applyPlan: applyPlan, undo: undo, refreshGame: refreshGame }, state: state };
 
   if (api.hooks && typeof api.hooks.onMapReady === 'function') {
     api.hooks.onMapReady(init);
